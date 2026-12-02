@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import json
+from pathlib import Path
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -18,6 +20,25 @@ class CameraModel:
     fy: float
     cx: float
     cy: float
+    distortion: tuple[float, ...] = ()
+
+    def __post_init__(self):
+        if self.width<=0 or self.height<=0 or not all(math.isfinite(v) for v in
+                (self.fx,self.fy,self.cx,self.cy)) or self.fx<=0 or self.fy<=0:
+            raise ValueError('Invalid pinhole camera calibration')
+        if len(self.distortion) not in (0,4,5,8,12,14) or not all(math.isfinite(v) for v in self.distortion):
+            raise ValueError('Invalid OpenCV distortion coefficients')
+
+    @classmethod
+    def from_json(cls,path,width,height):
+        data=json.loads(Path(path).read_text())
+        if data['width']!=width or data['height']!=height:
+            raise ValueError('Calibration dimensions differ from decoded video')
+        k=np.asarray(data['K'],dtype=float)
+        if k.shape!=(3,3) or not np.all(np.isfinite(k)) or not np.allclose(k[2],[0,0,1]) or abs(k[0,1])+abs(k[1,0])>1e-10:
+            raise ValueError('Calibration requires a finite zero-skew pinhole K')
+        camera=cls(width,height,k[0,0],k[1,1],k[0,2],k[1,2],tuple(data.get('distortion',())))
+        return camera,data
 
     @classmethod
     def from_fov(
@@ -42,6 +63,11 @@ class CameraModel:
 
         if not math.isfinite(u) or not math.isfinite(v):
             raise ValueError("pixel coordinates must be finite")
+        if self.distortion and any(self.distortion):
+            import cv2
+            k=np.array([[self.fx,0,self.cx],[0,self.fy,self.cy],[0,0,1.]])
+            xy=cv2.undistortPoints(np.array([[[u,v]]],dtype=float),k,np.asarray(self.distortion))[0,0]
+            return np.array([xy[0],xy[1],1.])
         return np.array(
             [(u - self.cx) / self.fx, (v - self.cy) / self.fy, 1.0],
             dtype=float,
@@ -68,8 +94,19 @@ class FlatGroundGeolocator:
     degrees. At zero attitude, the nadir camera's image top points forward.
     """
 
-    def __init__(self, camera: CameraModel) -> None:
+    def __init__(self, camera: CameraModel, *, camera_to_body_frd=None,
+                 camera_translation_body_frd_m=None, surface_height_m=0.) -> None:
         self.camera = camera
+        self.camera_to_body=np.asarray(camera_to_body_frd if camera_to_body_frd is not None
+                                      else [[0,-1,0],[1,0,0],[0,0,1]],dtype=float)
+        if self.camera_to_body.shape!=(3,3) or not np.all(np.isfinite(self.camera_to_body)) or not np.allclose(self.camera_to_body.T@self.camera_to_body,np.eye(3),atol=1e-7) or not np.isclose(np.linalg.det(self.camera_to_body),1):
+            raise ValueError('Camera mounting rotation must be a proper orthonormal matrix')
+        self.translation=np.asarray(camera_translation_body_frd_m if camera_translation_body_frd_m is not None else [0,0,0],dtype=float)
+        if self.translation.shape!=(3,) or not np.all(np.isfinite(self.translation)):
+            raise ValueError('Invalid camera lever arm')
+        if not math.isfinite(surface_height_m) or surface_height_m<0:
+            raise ValueError('Surface height must be finite and nonnegative')
+        self.surface_height_m=surface_height_m
 
     def locate(
         self, u: float, v: float, telemetry: TelemetrySample
@@ -80,19 +117,21 @@ class FlatGroundGeolocator:
         ray_camera = self.camera.ray_camera(u, v)
         # Camera [right, image-down, optical-forward] to body FRD. A pixel
         # below image centre lies behind/south of a north-facing UAV.
-        ray_body = np.array(
-            [-ray_camera[1], ray_camera[0], ray_camera[2]], dtype=float
-        )
-        ray_ned = self._body_to_ned(
+        ray_body = self.camera_to_body @ ray_camera
+        body_to_ned = self._body_to_ned(
             telemetry.roll, telemetry.pitch, telemetry.yaw
-        ) @ ray_body
+        )
+        ray_ned = body_to_ned @ ray_body
+        lever = body_to_ned @ self.translation
 
         down_component = float(ray_ned[2])
         if down_component <= 1e-9:
             raise ValueError("camera ray does not intersect the ground plane")
-        scale = telemetry.altitude / down_component
-        north_m = float(ray_ned[0] * scale)
-        east_m = float(ray_ned[1] * scale)
+        height=telemetry.altitude-lever[2]-self.surface_height_m
+        if height<=0: raise ValueError('Projection surface is at or above camera')
+        scale = height / down_component
+        north_m = float(lever[0]+ray_ned[0] * scale)
+        east_m = float(lever[1]+ray_ned[1] * scale)
         latitude, longitude = self._offset_wgs84(
             telemetry.latitude, telemetry.longitude, north_m, east_m
         )

@@ -1,12 +1,10 @@
-"""Telemetry CSV loading and nearest-timestamp synchronization."""
+"""Recorded telemetry loading and bounded source-time interpolation."""
 
 from __future__ import annotations
 
 import csv
 import math
-import threading
 from bisect import bisect_left
-from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
@@ -58,6 +56,8 @@ class TelemetrySeries:
         if not self._samples:
             raise ValueError("telemetry must contain at least one sample")
         self._timestamps = tuple(sample.timestamp for sample in self._samples)
+        if len(set(self._timestamps)) != len(self._timestamps):
+            raise ValueError("telemetry timestamps must be unique")
 
     @classmethod
     def from_csv(cls, path: str | Path) -> "TelemetrySeries":
@@ -135,56 +135,28 @@ class TelemetrySeries:
             )
         return result
 
+    def interpolate(self, timestamp: float, *, max_gap_s: float | None = 0.5) -> TelemetrySample:
+        """Interpolate recorded pose without extrapolating outside its time range."""
+        from .synchronization import euler_quaternion, quaternion_euler, slerp
 
-class LiveTelemetryBuffer:
-    """Bounded thread-safe telemetry history for live frame synchronization."""
-
-    def __init__(self, max_samples: int = 1_024) -> None:
-        if max_samples < 2:
-            raise ValueError("max_samples must be at least 2")
-        self._samples: deque[TelemetrySample] = deque(maxlen=max_samples)
-        self._condition = threading.Condition()
-
-    def append(self, sample: TelemetrySample) -> None:
-        with self._condition:
-            self._samples.append(sample)
-            self._condition.notify_all()
-
-    def __len__(self) -> int:
-        with self._condition:
-            return len(self._samples)
-
-    def wait_until_ready(self, timeout: float | None = None) -> bool:
-        with self._condition:
-            return self._condition.wait_for(lambda: bool(self._samples), timeout)
-
-    def nearest(self, timestamp: float, *, max_gap_s: float) -> TelemetrySample:
         if not math.isfinite(timestamp):
             raise ValueError("timestamp must be finite")
-        if not math.isfinite(max_gap_s) or max_gap_s < 0.0:
+        if max_gap_s is not None and (not math.isfinite(max_gap_s) or max_gap_s < 0):
             raise ValueError("max_gap_s must be finite and non-negative")
-        with self._condition:
-            if not self._samples:
-                raise LookupError("No live telemetry has been received")
-            ordered = sorted(self._samples, key=lambda sample: sample.timestamp)
-
-        timestamps = [sample.timestamp for sample in ordered]
-        index = bisect_left(timestamps, timestamp)
-        if index == 0:
-            result = ordered[0]
-        elif index == len(ordered):
-            result = ordered[-1]
-        else:
-            earlier, later = ordered[index - 1], ordered[index]
-            result = (
-                earlier
-                if timestamp - earlier.timestamp <= later.timestamp - timestamp
-                else later
-            )
-        gap = abs(result.timestamp - timestamp)
-        if gap > max_gap_s:
-            raise LookupError(
-                f"Nearest live telemetry is {gap:.3f}s from camera frame "
-                f"(allowed {max_gap_s:.3f}s)"
-            )
-        return result
+        index = bisect_left(self._timestamps, timestamp)
+        if index < len(self._samples) and self._timestamps[index] == timestamp:
+            return self._samples[index]
+        if index == 0 or index == len(self._samples):
+            raise LookupError(f"Frame {timestamp:g}s is outside telemetry [{self.first_timestamp:g}, {self.last_timestamp:g}]s")
+        a, b = self._samples[index-1], self._samples[index]
+        gap = max(timestamp-a.timestamp, b.timestamp-timestamp)
+        if max_gap_s is not None and gap > max_gap_s:
+            raise LookupError(f"Interpolation endpoint gap {gap:g}s exceeds {max_gap_s:g}s")
+        fraction = (timestamp-a.timestamp)/(b.timestamp-a.timestamp)
+        attitude = quaternion_euler(slerp(euler_quaternion(a.roll, a.pitch, a.yaw),
+                                          euler_quaternion(b.roll, b.pitch, b.yaw), fraction))
+        longitude_delta = (b.longitude-a.longitude+180) % 360-180
+        return TelemetrySample(timestamp,
+            a.latitude+fraction*(b.latitude-a.latitude),
+            (a.longitude+fraction*longitude_delta+180) % 360-180,
+            a.altitude+fraction*(b.altitude-a.altitude), *attitude)

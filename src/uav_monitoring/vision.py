@@ -33,7 +33,7 @@ class UltralyticsBotSort:
         model: str,
         *,
         tracker: str = "botsort_reid.yaml",
-        confidence: float = 0.25,
+        confidence: float = 0.30,
         iou: float = 0.70,
         device: str | None = None,
         classes: Sequence[int] | None = None,

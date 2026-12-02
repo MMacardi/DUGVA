@@ -1,0 +1,40 @@
+{
+  "method": "Sparse visual point annotations of the red vehicle followed by the camera, read from rectified image contact sheets before geographic scoring.",
+  "identity_status": "Visually inferred target identity; not an author-supplied identity annotation or a certified benchmark.",
+  "coordinate_system": "1280x720 rectified prepared video; point is vehicle visible centre, not a surveyed ground anchor",
+  "sequences": {
+    "DJI_1002": {
+      "points": [
+        {"frame_id": 0, "pixel": [642, 396]},
+        {"frame_id": 60, "pixel": [700, 372]},
+        {"frame_id": 120, "pixel": [592, 364]},
+        {"frame_id": 180, "pixel": [652, 408]},
+        {"frame_id": 240, "pixel": [610, 260]},
+        {"frame_id": 300, "pixel": [634, 458]},
+        {"frame_id": 360, "pixel": [544, 528]},
+        {"frame_id": 420, "pixel": [634, 354]},
+        {"frame_id": 539, "pixel": [696, 426]},
+        {"frame_id": 599, "pixel": [746, 420]},
+        {"frame_id": 659, "pixel": [810, 536]}
+      ],
+      "excluded": [
+        {"frame_id": 480, "reason": "Target too dark/occluded for confident sparse visual annotation"},
+        {"frame_id": 719, "reason": "Multiple red vehicles near intersection; identity ambiguous from one still"}
+      ]
+    },
+    "DJI_1005": {
+      "points": [
+        {"frame_id": 60, "pixel": [684, 444]},
+        {"frame_id": 120, "pixel": [636, 302]},
+        {"frame_id": 180, "pixel": [612, 580]},
+        {"frame_id": 240, "pixel": [856, 436]},
+        {"frame_id": 300, "pixel": [634, 532]},
+        {"frame_id": 420, "pixel": [560, 462]}
+      ],
+      "excluded": [
+        {"frame_id": 0, "reason": "Target outside/at edge of usable rectified frame"},
+        {"frame_id": 360, "reason": "Target obscured by tree/shadow"}
+      ]
+    }
+  }
+}

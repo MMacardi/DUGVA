@@ -87,7 +87,8 @@ class VideoPipeline:
         from .telemetry import TelemetrySeries
 
         self.config.validate()
-        telemetry = TelemetrySeries.from_csv(self.config.telemetry_path)
+        telemetry = (TelemetrySeries.from_csv(self.config.telemetry_path)
+                     if self.config.telemetry_path is not None else None)
         tracker = self._tracker or UltralyticsBotSort(
             self.config.model,
             tracker=self.config.tracker,
@@ -110,13 +111,27 @@ class VideoPipeline:
             capture.release()
             raise RuntimeError("Video reports invalid frame dimensions")
 
-        camera = CameraModel.from_fov(
-            width,
-            height,
-            self.config.horizontal_fov_deg,
-            self.config.vertical_fov_deg,
-        )
-        geolocator = FlatGroundGeolocator(camera)
+        geolocator = None
+        if telemetry is not None:
+            calibration={}
+            if self.config.camera_calibration_path is not None:
+                camera,calibration=CameraModel.from_json(self.config.camera_calibration_path,width,height)
+            else:
+                camera = CameraModel.from_fov(
+                    width, height, self.config.horizontal_fov_deg, self.config.vertical_fov_deg,
+                )
+            geolocator = FlatGroundGeolocator(camera,
+                camera_to_body_frd=calibration.get('camera_to_body_frd'),
+                camera_translation_body_frd_m=calibration.get('camera_translation_body_frd_m'),
+                surface_height_m=self.config.surface_height_m)
+        from .trajectory import GeoTrackFilter
+        geo_filter=GeoTrackFilter() if self.config.filter_geolocation else None
+        map_registrar=None
+        map_filter=GeoTrackFilter() if self.config.filter_geolocation else None
+        if self.config.reference_map_path is not None:
+            from .map_registration import MapRegistrar,LoFTRMapRegistrar
+            map_registrar=(LoFTRMapRegistrar(self.config.reference_map_path,self.config.map_weights_path)
+                           if self.config.map_matcher=='loftr' else MapRegistrar(self.config.reference_map_path))
 
         writer = None
         json_file = None
@@ -162,19 +177,48 @@ class VideoPipeline:
                 timestamp_s = self._video_timestamp(
                     capture, cv2, frame_id, source_fps
                 )
-                sample = telemetry.nearest(
-                    timestamp_s, max_gap_s=self.config.max_sync_gap_s
-                )
+                sample = None
+                sync = {"status": "no_telemetry"}
+                if telemetry is not None:
+                    try:
+                        sample = telemetry.interpolate(timestamp_s, max_gap_s=self.config.max_sync_gap_s)
+                        sync = {"status": "interpolated", "timestamp": timestamp_s,
+                                "clock": "video_relative_seconds"}
+                    except LookupError as exc:
+                        sync = {"status": "unavailable", "reason": str(exc)}
 
                 frame_started = time.perf_counter()
                 detections, annotated = tracker.track(frame)
+                detections = [d for d in detections if d.confidence >= self.config.confidence]
                 targets = self._geolocate_targets(
                     detections,
                     geolocator,
                     sample,
                     frame_id=frame_id,
                     timestamp_s=timestamp_s,
+                    anchor=self.config.geolocation_anchor,
                 )
+                if geo_filter is not None:
+                    geo_filter.prune(timestamp_s)
+                    for target in targets:
+                        if target['latitude'] is not None:
+                            target['filtered_geolocation']=geo_filter.update(target['tracking_id'],timestamp_s,
+                                                       target['latitude'],target['longitude'])
+                if map_registrar is not None:
+                    try:
+                        if sample is None: raise ValueError('Map search requires drone position')
+                        solution=map_registrar.register(frame,sample.latitude,sample.longitude,yaw_deg=sample.yaw)
+                        sync['map_registration']={'status':'accepted',**solution.diagnostics}
+                    except ValueError as exc:
+                        sync['map_registration']={'status':'rejected','reason':str(exc)}
+                    else:
+                        if map_filter is not None: map_filter.prune(timestamp_s)
+                        for target in targets:
+                            u,v=target['geolocation_pixel']['u'],target['geolocation_pixel']['v']
+                            target['map_geolocation']=solution.locate(u,v)
+                            if map_filter is not None:
+                                target['map_filtered_geolocation']=map_filter.update(target['tracking_id'],timestamp_s,
+                                                      **target['map_geolocation'])
                 frame_elapsed = time.perf_counter() - frame_started
                 frames_processed += 1
                 observations += len(targets)
@@ -185,8 +229,9 @@ class VideoPipeline:
                     "processing_fps": (
                         1.0 / frame_elapsed if frame_elapsed > 0.0 else None
                     ),
-                    "uav": _as_dict(sample),
+                    "uav": _as_dict(sample) if sample is not None else {},
                     "targets": targets,
+                    "synchronization": sync,
                 }
 
                 if json_file is not None:
@@ -212,6 +257,7 @@ class VideoPipeline:
                         break
                 self._pace(start, frames_read, source_fps, stop_event)
         finally:
+            if map_registrar is not None: map_registrar.close()
             capture.release()
             if writer is not None:
                 writer.release()
@@ -262,10 +308,12 @@ class VideoPipeline:
         *,
         frame_id: int,
         timestamp_s: float,
+        anchor: str = 'center',
     ) -> list[dict[str, Any]]:
         targets: list[dict[str, Any]] = []
         for detection in detections:
             u, v = detection.bbox.center
+            if anchor=='bottom_center': v=detection.bbox.y2
             target = {
                 "tracking_id": detection.tracking_id,
                 "class_id": detection.class_id,
@@ -274,8 +322,11 @@ class VideoPipeline:
                 "bbox": detection.bbox.as_dict(),
                 "frame_id": frame_id,
                 "timestamp": timestamp_s,
+                "geolocation_pixel": {'u':u,'v':v,'anchor':anchor},
             }
             try:
+                if sample is None:
+                    raise ValueError("No synchronized telemetry for this frame")
                 location = geolocator.locate(u, v, sample)
             except ValueError as exc:
                 target.update(

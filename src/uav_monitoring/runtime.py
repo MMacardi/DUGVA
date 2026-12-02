@@ -22,6 +22,8 @@ class StateSink(Protocol):
         frame_id: int,
         video_timestamp: float,
         processing_fps: float | None,
+        synchronization: dict[str, Any] | None = None,
+        accuracy: dict[str, Any] | None = None,
     ) -> None: ...
 
     def finish(self, summary: dict[str, Any] | None = None) -> None: ...
@@ -36,12 +38,13 @@ class MonitoringPipeline(Protocol):
 def make_monitoring_worker(
     pipeline: MonitoringPipeline, state: StateSink
 ) -> Callable[[threading.Event], None]:
-    """Adapt any recorded or live monitoring pipeline to the API worker."""
+    """Adapt a recorded-data monitoring pipeline to the API worker."""
 
     def worker(stop_event: threading.Event) -> None:
         state.start()
 
         def publish(record: dict[str, Any], jpeg: bytes | None) -> None:
+            diagnostics = {key: record[key] for key in ("synchronization", "accuracy") if key in record}
             state.update_frame(
                 uav=record["uav"],
                 targets=record["targets"],
@@ -49,6 +52,7 @@ def make_monitoring_worker(
                 frame_id=int(record["frame_id"]),
                 video_timestamp=float(record["timestamp"]),
                 processing_fps=record.get("processing_fps"),
+                **diagnostics,
             )
 
         try:

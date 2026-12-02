@@ -4,6 +4,19 @@ from uav_monitoring.state import MonitoringState
 
 
 class MonitoringStateTests(unittest.TestCase):
+    def test_diagnostics_are_published_and_detached(self):
+        state = MonitoringState()
+        state.start()
+        accuracy = {"mean_error_m": 2.0}
+        state.update_frame(uav={}, targets=[], jpeg=None, frame_id=0,
+                           video_timestamp=0, processing_fps=1,
+                           synchronization={"status":"unavailable"}, accuracy=accuracy)
+        accuracy["mean_error_m"] = 99
+        self.assertEqual(state.snapshot()["accuracy"]["mean_error_m"], 2.0)
+        self.assertEqual(state.snapshot()["synchronization"]["status"], "unavailable")
+        state.start()
+        self.assertEqual(state.snapshot()["accuracy"], {})
+
     def test_lifecycle_and_detached_snapshots(self):
         state = MonitoringState()
         state.start()

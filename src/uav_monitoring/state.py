@@ -24,6 +24,8 @@ class MonitoringState:
         self._processing_fps: float | None = None
         self._uav: dict[str, Any] = {}
         self._targets: list[dict[str, Any]] = []
+        self._synchronization: dict[str, Any] = {}
+        self._accuracy: dict[str, Any] = {}
         self._jpeg: bytes | None = None
         self._summary: dict[str, Any] | None = None
         self._started_at: float | None = None
@@ -45,6 +47,8 @@ class MonitoringState:
             self._processing_fps = None
             self._uav = {}
             self._targets = []
+            self._synchronization = {}
+            self._accuracy = {}
             self._jpeg = None
             self._summary = None
             self._started_at = now
@@ -64,6 +68,8 @@ class MonitoringState:
         video_timestamp: float,
         processing_fps: float | None,
         processed_frames: int | None = None,
+        synchronization: dict[str, Any] | None = None,
+        accuracy: dict[str, Any] | None = None,
     ) -> None:
         if not isinstance(frame_id, int) or isinstance(frame_id, bool) or frame_id < 0:
             raise ValueError("frame_id must be a non-negative integer")
@@ -90,6 +96,8 @@ class MonitoringState:
                 raise RuntimeError("cannot publish a frame unless state is running")
             self._uav = detached_uav
             self._targets = detached_targets
+            self._synchronization = self._json_copy(synchronization or {})
+            self._accuracy = self._json_copy(accuracy or {})
             self._frame_id = frame_id
             self._video_timestamp = float(video_timestamp)
             self._processing_fps = (
@@ -140,6 +148,8 @@ class MonitoringState:
             "processing_fps": self._processing_fps,
             "uav": self._json_copy(self._uav),
             "targets": self._json_copy(self._targets),
+            "synchronization": self._json_copy(self._synchronization),
+            "accuracy": self._json_copy(self._accuracy),
             "has_video": self._jpeg is not None,
             "summary": self._json_copy(self._summary),
             "started_at": self._started_at,

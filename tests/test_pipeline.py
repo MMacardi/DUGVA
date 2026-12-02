@@ -11,9 +11,6 @@ from uav_monitoring.models import BoundingBox, TrackedDetection
 from uav_monitoring.pipeline import VideoPipeline
 
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
 class FakeTracker:
     def track(self, frame):
         detection = TrackedDetection(
@@ -42,9 +39,12 @@ class VideoPipelineTests(unittest.TestCase):
             writer.release()
 
             output = temp / "targets.jsonl"
+            telemetry = temp / "telemetry.csv"
+            telemetry.write_text("timestamp,latitude,longitude,altitude,roll,pitch,yaw\n"
+                                 "0,47,8,30,0,0,0\n0.2,47,8,30,0,0,0\n0.4,47,8,30,0,0,0\n")
             config = PipelineConfig(
                 video_path=video,
-                telemetry_path=ROOT / "data" / "telemetry" / "simulated.csv",
+                telemetry_path=telemetry,
                 horizontal_fov_deg=90.0,
                 vertical_fov_deg=90.0,
                 output_jsonl=output,
@@ -69,6 +69,21 @@ class VideoPipelineTests(unittest.TestCase):
             rows = [json.loads(line) for line in output.read_text().splitlines()]
             self.assertEqual(len(rows), 3)
             self.assertEqual(rows[-1]["frame_id"], 2)
+
+            config.telemetry_path = None
+            records = []
+            VideoPipeline(config, tracker=FakeTracker()).run(on_frame=lambda r,j: records.append(r))
+            self.assertEqual(len(records), 3)
+            self.assertIsNone(records[0]["targets"][0]["latitude"])
+            self.assertEqual(records[0]["synchronization"]["status"], "no_telemetry")
+
+            config.telemetry_path = telemetry
+            telemetry.write_text("timestamp,latitude,longitude,altitude,roll,pitch,yaw\n10,47,8,30,0,0,0\n")
+            records = []
+            VideoPipeline(config, tracker=FakeTracker()).run(on_frame=lambda r,j: records.append(r))
+            self.assertEqual(len(records), 3)
+            self.assertTrue(all(r["synchronization"]["status"] == "unavailable" for r in records))
+            self.assertTrue(all(len(r["targets"]) == 1 for r in records))
 
 
 if __name__ == "__main__":

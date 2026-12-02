@@ -1,175 +1,152 @@
-# UAV AI Monitoring MVP
+# UAV recorded-data processing framework
 
-A ground-station prototype for the bachelor thesis **“Design and
-Implementation of an AI-Based UAV Visual Monitoring and Target Geolocation
-System.”** It implements the recorded-video MVP described in
-`PROJECT_CONTEXT_BOTSORT.md`:
+Process real UAV recordings locally:
 
 ```text
-recorded video -> YOLO -> BoT-SORT -> telemetry sync
-               -> flat-ground geolocation -> JSON/API/dashboard
+video -> YOLO -> BoT-SORT -> optional synchronized telemetry
+      -> optional ground projection -> JSONL / annotated video / dashboard
 ```
 
-Detection, tracking, synchronization, geolocation, storage, and visualization
-all run on the laptop. In addition to recorded files, the application can now
-consume a PX4 SITL vehicle and Gazebo camera as live simulated inputs.
+The main processing application has no flight-control integration. Telemetry is optional:
+without it, detections and tracks are preserved but coordinates are unavailable.
+The detection confidence threshold defaults to **0.30**.
 
-## What is implemented
+An independent [detector testing module](docs/DETECTION_LAB_RU.md) supports
+swapping datasets, weights and detector adapters before generating full flights:
+`python -m detection_lab --config configs/detection_lab.json --output runs/detection_lab/baseline`.
 
-- Ultralytics YOLO with persistent **BoT-SORT** tracking IDs, camera-motion
-  compensation, and appearance ReID;
-- CSV telemetry validation and nearest-timestamp matching;
-- nadir-camera ray projection with roll, pitch, and yaw;
-- flat-ground intersection and WGS84 latitude/longitude output;
-- per-frame JSONL and optional annotated MP4 output;
-- `GET /health`, `GET /uav`, and `GET /targets`;
-- live WebSocket updates at `/ws` and MJPEG at `/video-feed`;
-- a dependency-free browser dashboard at `/`;
-- live Gazebo Transport camera input with latest-frame buffering;
-- live PX4 position and attitude input through MAVSDK/MAVLink;
-- unit and integration tests that do not require model weights.
+An optional, separate [Gazebo/PX4 dataset generator](docs/DATASET_GENERATOR.md)
+provides `python -m dataset_generator doctor|run|validate` and offline evaluation.
+See its guide for the simulator environment, recording checks and limitations.
+New simulator captures include verified frame/pose pairing, render timestamps
+and estimator sample-age measurements; see [timing validation](docs/TIMING_VALIDATION.md).
+Dataset synchronization and camera-pose conversion happen **before** the framework:
+see [external preparation and repeated framework tests](docs/SYNC_FRAMEWORK_RETEST_RU.md).
+The framework consumes already synchronized inputs and does not estimate clock offsets.
 
-## Setup
+## Installation
 
-Python 3.11 or newer is recommended. Select a PyTorch build compatible with
-your NVIDIA CUDA version if GPU acceleration is required.
+Python 3.11 or newer. From the project directory on Windows:
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 ```
 
-Linux/macOS activation is `source .venv/bin/activate`.
+On Linux, activate with `source .venv/bin/activate`. An existing `.venv-wsl`
+environment can still be used in WSL; that name is not a project requirement.
+First inference may download model weights.
 
-Put a UAV clip at `data/video/sample.mp4`, or use another path. The repository
-does not include footage or model weights. On the first real run, Ultralytics
-will download `yolo11n.pt` if it is not already cached, so that run requires an
-internet connection.
+## Video without telemetry
 
-## Batch run
-
-```powershell
-python -m uav_monitoring run `
-  --video data/video/sample.mp4 `
-  --telemetry data/telemetry/simulated.csv
+```shell
+python -m uav_monitoring run --video footage.mp4 --classes 0,2,5,7 --confidence 0.3
+python -m uav_monitoring serve --video footage.mp4 --classes 0,2,5,7 --port 8000
 ```
 
-This writes `runs/targets.jsonl` and `runs/annotated.mp4` and prints each target
-observation. Press `q` when using `--show`. Useful options include:
+Open http://127.0.0.1:8000 for the dashboard. Stop a previous server with Ctrl+C
+before reusing its port. The classes above are COCO person, car, bus and truck.
 
-```text
---model yolo11n.pt       model weights/name
---tracker botsort_reid.yaml  packaged BoT-SORT + ReID configuration
---device 0               first CUDA GPU (use cpu for CPU)
---classes 0,2,5,7        only person/car/bus/truck COCO IDs
---confidence 0.25        detector confidence threshold
---hfov 78 --vfov 64      camera field of view in degrees
---max-sync-gap 0.2       fail when telemetry is too far from a frame
---frame-stride 2         process every second frame
+The batch command writes `runs/targets.jsonl` and `runs/annotated.mp4`.
+The server writes JSONL by default. Use `--output-jsonl` and
+`--output-video` for separate output paths: existing outputs are overwritten.
+Run `python -m uav_monitoring run --help` for other options.
+
+## Video with telemetry and geolocation
+
+```shell
+python -m uav_monitoring run --video footage.mp4 --telemetry flight.csv --hfov 78 --vfov 64 --max-sync-gap 0.5
 ```
 
-Run `python -m uav_monitoring run --help` for all options.
+**The FOV values above are examples, not a camera calibration.** Both must be
+provided explicitly for geolocation and must describe the actual recorded image,
+including any crop. The current projection assumes a fixed nadir camera and a
+locally flat ground plane. It does not model an independently moving gimbal,
+lens distortion, terrain or rolling shutter.
 
-The packaged `botsort_reid.yaml` uses native detector features when possible.
-For a faster motion/IoU-only baseline, pass `--tracker botsort.yaml`; for a
-ByteTrack comparison, pass `--tracker bytetrack.yaml`.
-
-## Dashboard/API run
-
-```powershell
-python -m uav_monitoring serve `
-  --video data/video/sample.mp4 `
-  --telemetry data/telemetry/simulated.csv `
-  --host 127.0.0.1 --port 8000
-```
-
-Open <http://127.0.0.1:8000>. Recorded footage is paced at its source frame
-rate so the browser can display it in real time. Use `--no-realtime` to process
-as quickly as possible. Interactive API documentation is at `/docs`.
-
-## PX4 + Gazebo simulated input
-
-For a town with cars, pedestrians, buildings, and QGroundControl flight
-instructions, see [the tracking scene guide (Russian)](docs/TRACKING_SCENE_RU.md).
-Prepare it inside WSL with `python3 scripts/prepare_tracking_scene.py`.
-To use manually extracted models without network access, add
-`--models-dir "/mnt/c/Users/dias/Desktop/Models"` (Prius Hybrid, Evata,
-and Walking actor folders).
-
-The `serve-sim` command receives a Gazebo down-camera directly through Gazebo
-Transport and receives PX4 SITL telemetry through MAVSDK:
-
-```bash
-python -m uav_monitoring serve-sim \
-  --camera-topic auto \
-  --mavsdk-address udpin://0.0.0.0:14540
-```
-
-Installation and launch require PX4/Gazebo packages inside WSL2. Follow the
-complete, pinned walkthrough in
-[`docs/PX4_GAZEBO_SETUP.md`](docs/PX4_GAZEBO_SETUP.md). The application uses
-camera and telemetry receive times for live synchronization and treats PX4
-relative altitude as AGL for the flat-ground projection.
-
-## Input telemetry
-
-CSV columns are required exactly as shown:
+Required telemetry CSV columns:
 
 ```csv
 timestamp,latitude,longitude,altitude,roll,pitch,yaw
-0.0,30.274100,120.155100,40,0,0,0
 ```
 
-- `timestamp` is seconds relative to the start of the video;
-- `altitude` is height above the local ground plane (AGL), in metres;
-- attitude angles are degrees;
-- yaw is clockwise from north;
-- the fixed camera points straight down, with image top aligned to the UAV's
-  forward direction.
+- `timestamp`: seconds on the video's time axis, with the same original origin.
+  Do not independently zero the first telemetry row if logging started earlier.
+- `latitude,longitude`: WGS84 degrees.
+- `altitude`: metres above the local ground plane (AGL), **not** ellipsoid or
+  mean-sea-level altitude.
+- `roll,pitch,yaw`: degrees, ZYX body-FRD to world-NED orientation; yaw is
+  clockwise from north. Camera/gimbal orientation is not interchangeable with
+  aircraft orientation.
 
-World coordinates use North-East-Down (NED) and the UAV body uses
-Forward-Right-Down (FRD). At zero yaw, a pixel to the image right projects east
-and a pixel below image centre projects south.
+Pose is interpolated at frame time (linear position, quaternion SLERP attitude).
+By default each bracketing sample must be within 0.5 seconds; extrapolation is
+not allowed. Missing synchronization preserves detections with null coordinates
+and an explicit reason. This interpolation does not automatically recover clock
+offset or drift. OpenCV frame timestamps are used, with index/FPS fallback;
+variable-rate and edited recordings need additional timestamp validation.
 
-Each JSONL line has the synchronized UAV sample and all current observations:
+ROS bags, image sequences, DJI SRT and native flight logs need dataset-specific
+conversion: they are **not** accepted directly by the current CLI. Preserve
+source timestamps, coordinate conventions and camera calibration during
+conversion. Do not concatenate image sequences at an arbitrary FPS for
+geolocation.
 
-```json
-{
-  "frame_id": 42,
-  "timestamp": 1.4,
-  "uav": {"latitude": 30.2741, "longitude": 120.1551, "altitude": 40.0},
-  "targets": [{
-    "tracking_id": 12,
-    "class": "car",
-    "confidence": 0.91,
-    "latitude": 30.27414,
-    "longitude": 120.15526,
-    "north_m": 4.4,
-    "east_m": 15.4
-  }]
-}
-```
+## Data and accuracy
+
+- [Real recording sources and their limitations (Russian)](docs/REAL_VIDEO_DATASETS_RU.md)
+- [Independent geolocation error measurement (Russian)](docs/GEOLOCATION_EVALUATION_RU.md)
+- [Recorded-data synchronization](SYNC_Problem.md)
+- [AirLock trial with assumed camera pose (Russian)](docs/AIRLOCK_EXPERIMENT_RU.md)
+- [Current project context](PROJECT_CONTEXT_BOTSORT.md)
+
+Aircraft GPS is an input, not ground truth for cars or people. There is currently
+no real-world object-reference loader/evaluator; dashboard error fields remain
+unevaluated until independent reference annotations are integrated. Detector
+confidence is not a distance error or a calibrated geolocation uncertainty.
 
 ## Tests
 
-```powershell
-python -m pytest
+```shell
+python -m unittest discover -s tests -v
 ```
 
-The tests use a fake tracker and synthetic video, so they do not download YOLO
-weights or require a GPU.
+Tests use temporary image/CSV fixtures and an injected tracker; no flight
+simulator or model download is needed.
 
-## MVP limitations
+## Removed integration and recovery
 
-- recorded video or a live Gazebo camera (not yet RTSP/RTP hardware video);
-- logged CSV telemetry or live PX4 MAVLink through MAVSDK;
-- pinhole FOV camera model with no lens-distortion calibration;
-- flat terrain and altitude interpreted as AGL;
-- in-memory state plus JSONL rather than PostgreSQL/PostGIS;
-- one UAV and one local dashboard.
+PX4/Gazebo adapters, scene tooling, simulator-specific evaluation, fixtures and
+setup instructions have been removed. Before removal the working source,
+tests, documentation, scene files and configuration were backed up to
+`runs/backups/before-recorded-data-only-20261011.zip` (ignored by Git).
+External simulator installations, downloaded models and existing run outputs
+were not deleted.
 
-These boundaries are deliberate. Camera calibration, real hardware transport,
-terrain, evaluation scripts, and a database can be added as later thesis
-phases without changing the core interfaces.
+## Calibration and scientific evaluation
+
+Recorded-video processing supports explicit camera calibration, mounting and
+surface hypotheses, optional causal geographic filtering, and optional independent
+basemap registration. See [configuration and limitations](docs/FRAMEWORK_CALIBRATION_RU.md).
+
+The external `dataset_generator` tooling includes a physical WMM magnetometer
+compatible with the installed PX4 bridge; synchronization remains outside the
+recorded-video framework. The scientific comparison, fixed parameters, negative
+results and full-flight AirLock tests are documented in
+the locally generated `runs/framework_scientific_20261031/REPORT_RU.md`.
+Generated runs and videos are excluded from Git; use the scripts in `scripts/` to reproduce them.
+
+### Gazebo geolocation results
+
+The latest local Gazebo evaluation (31 October 2026) produced these ground-plane RMSE values. These simulator results do not measure real-world accuracy.
+
+| Capture | RMSE (m) |
+| --- | ---: |
+| PX4 WMM physical 101 | 0.646 |
+| PX4 WMM physical 202 | 0.642 |
+| Timing 125 Hz | 1.931 |
+| Legacy 101 | 2.097 |
+| Legacy 202 | 2.106 |
+
+Annotated videos with per-detection error in metres are stored locally under `runs/framework_scientific_20261031/videos_with_errors/`. See [dataset generation](docs/DATASET_GENERATOR.md), [timing validation](docs/TIMING_VALIDATION.md), [dataset results](docs/DATASET_GENERATION_RESULTS.md), and [asset licenses](docs/DATASET_ASSETS_LICENSE.md).

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-from .config import PipelineConfig, SimulationConfig
+from .config import PipelineConfig
 from .pipeline import VideoPipeline
 
 
@@ -25,7 +25,7 @@ def _class_ids(value: str) -> tuple[int, ...]:
 
 
 def _add_vision_arguments(
-    parser: argparse.ArgumentParser, *, hfov: float, vfov: float
+    parser: argparse.ArgumentParser, *, hfov: float | None, vfov: float | None
 ) -> None:
     parser.add_argument("--model", default="yolo11n.pt", help="YOLO weights or name")
     parser.add_argument(
@@ -33,7 +33,7 @@ def _add_vision_arguments(
         default="botsort_reid.yaml",
         help="tracker YAML (default: packaged BoT-SORT with ReID)",
     )
-    parser.add_argument("--confidence", type=float, default=0.25)
+    parser.add_argument("--confidence", type=float, default=0.30)
     parser.add_argument("--iou", type=float, default=0.70)
     parser.add_argument("--device", help="inference device, e.g. cpu, 0, or cuda:0")
     parser.add_argument(
@@ -41,6 +41,13 @@ def _add_vision_arguments(
     )
     parser.add_argument("--hfov", type=float, default=hfov, help="horizontal FOV")
     parser.add_argument("--vfov", type=float, default=vfov, help="vertical FOV")
+    parser.add_argument('--camera-calibration',type=Path,help='Explicit K, distortion and optional mounting JSON')
+    parser.add_argument('--surface-height',type=float,default=0.,help='Projection surface height above ground, metres')
+    parser.add_argument('--filter-geolocation',action='store_true',help='Export causal filtered coordinates alongside raw coordinates')
+    parser.add_argument('--reference-map',type=Path,help='Optional georeferenced RGB basemap, requires rasterio')
+    parser.add_argument('--map-matcher',choices=['sift','loftr'],default='sift')
+    parser.add_argument('--map-weights',type=Path,help='Local LoFTR outdoor checkpoint; no implicit downloads')
+    parser.add_argument('--geolocation-anchor',choices=['center','bottom_center'],default='center')
 
 
 def _add_output_arguments(parser: argparse.ArgumentParser) -> None:
@@ -53,14 +60,14 @@ def _add_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--telemetry",
         type=Path,
-        default=Path("data/telemetry/simulated.csv"),
-        help="timestamped telemetry CSV",
+        help="optional real telemetry CSV; omit for detection/tracking only",
     )
-    _add_vision_arguments(parser, hfov=78.0, vfov=64.0)
+    _add_vision_arguments(parser, hfov=None, vfov=None)
     parser.add_argument(
         "--max-sync-gap",
         type=float,
-        help="reject telemetry farther than this many seconds",
+        default=0.5,
+        help="maximum distance to each telemetry interpolation endpoint",
     )
     parser.add_argument("--frame-stride", type=int, default=1)
     _add_output_arguments(parser)
@@ -94,6 +101,13 @@ def _config(args: argparse.Namespace, *, realtime: bool) -> PipelineConfig:
         output_video=args.output_video,
         show=getattr(args, "show", False),
         realtime=realtime,
+        camera_calibration_path=args.camera_calibration,
+        surface_height_m=args.surface_height,
+        filter_geolocation=args.filter_geolocation,
+        reference_map_path=args.reference_map,
+        map_matcher=args.map_matcher,
+        map_weights_path=args.map_weights,
+        geolocation_anchor=args.geolocation_anchor,
     )
 
 
@@ -131,52 +145,6 @@ def _serve(args: argparse.Namespace) -> int:
     return 0
 
 
-def _simulation_config(args: argparse.Namespace) -> SimulationConfig:
-    return SimulationConfig(
-        camera_topic=args.camera_topic,
-        mavsdk_address=args.mavsdk_address,
-        model=args.model,
-        tracker=args.tracker,
-        confidence=args.confidence,
-        iou=args.iou,
-        device=args.device,
-        classes=args.classes,
-        horizontal_fov_deg=args.hfov,
-        vertical_fov_deg=args.vfov,
-        max_sync_gap_s=args.max_sync_gap,
-        telemetry_rate_hz=args.telemetry_rate,
-        connection_timeout_s=args.connection_timeout,
-        camera_timeout_s=args.camera_timeout,
-        output_jsonl=args.output_jsonl,
-        output_video=args.output_video,
-        output_fps=args.output_fps,
-        show=args.show,
-    )
-
-
-def _serve_simulation(args: argparse.Namespace) -> int:
-    try:
-        import uvicorn
-    except ImportError as exc:
-        raise RuntimeError(
-            "FastAPI/Uvicorn dependencies are missing; install the project first."
-        ) from exc
-
-    from .api import MonitoringState, create_app
-    from .runtime import make_monitoring_worker
-    from .simulation_pipeline import SimulationPipeline
-
-    config = _simulation_config(args)
-    config.validate()
-    state = MonitoringState()
-    pipeline = SimulationPipeline(config)
-    app = create_app(
-        state=state, worker=make_monitoring_worker(pipeline, state)
-    )
-    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="uav-monitor",
@@ -208,30 +176,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.set_defaults(handler=_serve)
 
-    simulation = subparsers.add_parser(
-        "serve-sim", help="run dashboard from PX4 SITL and Gazebo inputs"
-    )
-    _add_vision_arguments(simulation, hfov=99.7, vfov=83.3)
-    _add_output_arguments(simulation)
-    _add_server_arguments(simulation)
-    simulation.add_argument(
-        "--camera-topic",
-        default="auto",
-        help="Gazebo image topic, or 'auto' to discover the x500 camera",
-    )
-    simulation.add_argument(
-        "--mavsdk-address", default="udpin://0.0.0.0:14540"
-    )
-    simulation.add_argument("--telemetry-rate", type=float, default=20.0)
-    simulation.add_argument("--max-sync-gap", type=float, default=0.5)
-    simulation.add_argument("--connection-timeout", type=float, default=30.0)
-    simulation.add_argument("--camera-timeout", type=float, default=30.0)
-    simulation.add_argument("--output-fps", type=float, default=30.0)
-    simulation.add_argument("--show", action="store_true")
-    simulation.set_defaults(
-        output_jsonl=Path("runs/simulation-targets.jsonl"),
-        handler=_serve_simulation,
-    )
     return parser
 
 

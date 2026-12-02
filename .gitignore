@@ -31,3 +31,6 @@ Thumbs.db
 runs/
 outputs/
 !data/video/README.md
+datasets/
+.tmp/
+deliverables/
